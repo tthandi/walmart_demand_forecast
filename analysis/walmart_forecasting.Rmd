@@ -1,0 +1,213 @@
+---
+title: "Walmart Demand Forecasting"
+author: "Tejas Thandi"
+date: "2026-07-04"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+
+library(dplyr)
+library(plotly)
+library(glmnet)
+
+source("../src/prepare_walmart_features.R")
+```
+
+## Project Goal
+
+This analysis adapts my `ECON 491 Data Analytics` final project into a cleaner, portfolio-ready workflow. The goal is to forecast Walmart demand at the state level and compare regression-based and time-series forecasting methods on a 28-day holdout period.
+
+## Load and Prepare Data
+
+```{r}
+raw_data <- load_walmart_data()
+
+daily_panel <- build_state_daily_panel(
+  calendar = raw_data$calendar,
+  sales_train_validation = raw_data$sales_train_validation,
+  sales_test_validation = raw_data$sales_test_validation,
+  sell_prices = raw_data$sell_prices
+)
+
+model_frame <- prepare_model_frame(daily_panel)
+
+glimpse(model_frame)
+```
+
+## Exploratory Analysis
+
+```{r}
+plot_ly(data = daily_panel, x = ~date) %>%
+  add_trace(y = ~CA, type = "scatter", mode = "lines", name = "CA Daily Units") %>%
+  add_trace(y = ~TX, type = "scatter", mode = "lines", name = "TX Daily Units") %>%
+  add_trace(y = ~WI, type = "scatter", mode = "lines", name = "WI Daily Units") %>%
+  layout(
+    title = "Daily Walmart Units Sold by State",
+    xaxis = list(title = "Date"),
+    yaxis = list(title = "Units")
+  )
+```
+
+```{r}
+plot_ly(data = daily_panel, x = ~date) %>%
+  add_trace(y = ~CA_Price, type = "scatter", mode = "lines", name = "CA Average Price") %>%
+  add_trace(y = ~TX_Price, type = "scatter", mode = "lines", name = "TX Average Price") %>%
+  add_trace(y = ~WI_Price, type = "scatter", mode = "lines", name = "WI Average Price") %>%
+  layout(
+    title = "Average Selling Price by State",
+    xaxis = list(title = "Date"),
+    yaxis = list(title = "Price")
+  )
+```
+
+## Train / Test Split
+
+```{r}
+train_end <- 1941 - 28
+
+train_data <- model_frame[1:train_end, ]
+test_data <- model_frame[(train_end + 1):1941, ]
+```
+
+## OLS Benchmarks
+
+```{r}
+ca_ols <- lm(
+  CA ~ combined_month + combined_day + combined_event1 + combined_event2 + snap_CA + CA_Price - 1,
+  data = train_data
+)
+
+tx_ols <- lm(
+  TX ~ combined_month + combined_day + combined_event1 + combined_event2 + snap_TX + TX_Price - 1,
+  data = train_data
+)
+
+wi_ols <- lm(
+  WI ~ combined_month + combined_day + combined_event1 + combined_event2 + snap_WI + WI_Price - 1,
+  data = train_data
+)
+
+test_data$pred_ca_ols <- predict(ca_ols, newdata = test_data)
+test_data$pred_tx_ols <- predict(tx_ols, newdata = test_data)
+test_data$pred_wi_ols <- predict(wi_ols, newdata = test_data)
+
+ols_results <- tibble(
+  model = c("CA OLS", "TX OLS", "WI OLS"),
+  rmse = c(
+    calculate_rmse(test_data$CA, test_data$pred_ca_ols),
+    calculate_rmse(test_data$TX, test_data$pred_tx_ols),
+    calculate_rmse(test_data$WI, test_data$pred_wi_ols)
+  )
+)
+
+ols_results
+```
+
+## Lasso Benchmarks
+
+```{r}
+fit_lasso <- function(train_df, test_df, target, drop_columns) {
+  train_matrix <- train_df[, !(names(train_df) %in% drop_columns)]
+  test_matrix <- test_df[, !(names(test_df) %in% drop_columns)]
+
+  x_train <- data.matrix(train_matrix[, names(train_matrix) != target])
+  y_train <- train_matrix[[target]]
+  x_test <- data.matrix(test_matrix[, names(test_matrix) != target])
+
+  cv_model <- cv.glmnet(x_train, y_train, alpha = 1)
+  fitted_model <- glmnet(x_train, y_train, alpha = 1, lambda = cv_model$lambda.min)
+
+  as.numeric(predict(fitted_model, newx = x_test))
+}
+
+test_data$pred_ca_lasso <- fit_lasso(
+  train_data,
+  test_data,
+  target = "CA",
+  drop_columns = c("TX", "WI", "TX_Price", "WI_Price", "snap_TX", "snap_WI")
+)
+
+test_data$pred_tx_lasso <- fit_lasso(
+  train_data,
+  test_data,
+  target = "TX",
+  drop_columns = c("CA", "WI", "CA_Price", "WI_Price", "snap_CA", "snap_WI")
+)
+
+test_data$pred_wi_lasso <- fit_lasso(
+  train_data,
+  test_data,
+  target = "WI",
+  drop_columns = c("CA", "TX", "CA_Price", "TX_Price", "snap_CA", "snap_TX")
+)
+
+lasso_results <- tibble(
+  model = c("CA Lasso", "TX Lasso", "WI Lasso"),
+  rmse = c(
+    calculate_rmse(test_data$CA, test_data$pred_ca_lasso),
+    calculate_rmse(test_data$TX, test_data$pred_tx_lasso),
+    calculate_rmse(test_data$WI, test_data$pred_wi_lasso)
+  )
+)
+
+lasso_results
+```
+
+## Time-Series Benchmarks
+
+```{r}
+ca_ar <- arima(train_data$CA, c(49, 0, 0))
+ca_ma <- arima(train_data$CA, c(0, 0, 43))
+ca_arma <- arima(train_data$CA, c(30, 0, 3))
+
+tx_ar <- arima(train_data$TX, c(31, 0, 0))
+tx_ma <- arima(train_data$TX, c(0, 0, 43))
+tx_arma <- arima(train_data$TX, c(3, 0, 7))
+
+wi_ar <- arima(train_data$WI, c(31, 0, 0))
+wi_ma <- arima(train_data$WI, c(0, 0, 35))
+wi_arma <- arima(train_data$WI, c(8, 0, 8))
+
+time_series_results <- tibble(
+  model = c(
+    "CA AR", "CA MA", "CA ARMA",
+    "TX AR", "TX MA", "TX ARMA",
+    "WI AR", "WI MA", "WI ARMA"
+  ),
+  rmse = c(
+    calculate_rmse(test_data$CA, predict(ca_ar, n.ahead = 28)$pred),
+    calculate_rmse(test_data$CA, predict(ca_ma, n.ahead = 28)$pred),
+    calculate_rmse(test_data$CA, predict(ca_arma, n.ahead = 28)$pred),
+    calculate_rmse(test_data$TX, predict(tx_ar, n.ahead = 28)$pred),
+    calculate_rmse(test_data$TX, predict(tx_ma, n.ahead = 28)$pred),
+    calculate_rmse(test_data$TX, predict(tx_arma, n.ahead = 28)$pred),
+    calculate_rmse(test_data$WI, predict(wi_ar, n.ahead = 28)$pred),
+    calculate_rmse(test_data$WI, predict(wi_ma, n.ahead = 28)$pred),
+    calculate_rmse(test_data$WI, predict(wi_arma, n.ahead = 28)$pred)
+  )
+)
+
+time_series_results
+```
+
+## Model Comparison
+
+```{r}
+all_results <- bind_rows(ols_results, lasso_results, time_series_results)
+
+plot_ly(all_results, x = ~model, y = ~rmse, type = "bar") %>%
+  layout(
+    title = "RMSE Comparison Across Forecasting Approaches",
+    xaxis = list(title = "Model"),
+    yaxis = list(title = "RMSE")
+  )
+```
+
+## Takeaways
+
+- Demand patterns differ meaningfully across California, Texas, and Wisconsin.
+- Calendar effects, SNAP indicators, and selling prices help explain short-run variation in sales.
+- The project compares interpretable regression benchmarks with more flexible regularized and time-series approaches.
+- The original course work is preserved in `reports/`, while this version makes the analysis easier to read and reproduce.

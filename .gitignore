@@ -1,0 +1,18 @@
+# R / RStudio
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+
+# macOS
+.DS_Store
+
+# Full raw datasets kept out of version control
+data/raw/sales_train_validation.csv
+data/raw/sales_test_validation.csv
+data/raw/sell_prices.csv
+data/raw/weights_validation.csv
+
+# Rendered artifacts
+analysis/*.html
+analysis/*.pdf
